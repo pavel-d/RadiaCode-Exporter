@@ -1,0 +1,54 @@
+# Radicode-Exporter configuration
+#
+# Copy this file to config.ini and edit for your system.
+
+[device]
+# Friendly name used in logs and Home Assistant
+name = RadiaCode 103
+
+# Stable slug used in Home Assistant unique IDs and Prometheus labels
+id = radiacode_103
+
+# Reserved for future multi-device support. Leave blank for one detector.
+usb_serial =
+
+# How often to poll the device
+poll_interval_seconds = 4
+
+# USB command timeout
+usb_timeout_ms = 3000
+
+# true = verbose raw USB and DATA_BUF logs
+# false = normal service logging
+debug = false
+
+
+[mqtt]
+host = 127.0.0.1
+port = 1883
+
+# Leave blank for anonymous MQTT
+username =
+password =
+
+client_id = radicode-exporter
+base_topic = radiacode/103
+
+# Home Assistant usually works best with retained sensor states.
+retain = true
+qos = 0
+
+
+[homeassistant]
+# Publish MQTT Discovery config topics.
+enabled = true
+discovery_prefix = homeassistant
+manufacturer = RadiaCode
+model = RadiaCode 103
+
+
+[exporter]
+# Prometheus endpoint: http://host:9788/metrics
+enabled = true
+listen = 0.0.0.0
+port = 9788

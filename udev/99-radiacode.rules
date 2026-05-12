@@ -1,0 +1,12 @@
+# Radicode-Exporter udev rule for RadiaCode 10x devices.
+#
+# Install:
+#   sudo groupadd --system radicode || true
+#   sudo usermod -aG radicode <your-user>
+#   sudo install -m 0644 udev/99-radiacode.rules /etc/udev/rules.d/99-radiacode.rules
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# Then unplug/replug the detector.
+
+SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="f123", MODE="0660", GROUP="radicode"

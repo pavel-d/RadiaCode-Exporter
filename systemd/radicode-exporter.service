@@ -1,0 +1,18 @@
+[Unit]
+Description=Radicode-Exporter RadiaCode MQTT and Prometheus Exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/radicode-exporter -c /etc/radicode-exporter/config.ini
+Restart=always
+RestartSec=5
+User=radicode
+Group=radicode
+
+# If USB permissions are not configured yet, test manually with sudo first.
+# Do not leave this service running as root unless you specifically choose to.
+
+[Install]
+WantedBy=multi-user.target
