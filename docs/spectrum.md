@@ -2,8 +2,8 @@
 
 Set `spectrum_enabled = true` in the `[exporter]` section of the configuration.
 The exporter uses the same USB connection as the scalar poll and reads
-`VS.SPEC_ACCUM` approximately once a minute. It never resets the detector's dose
-or spectrum.
+`VS.SPEC_ACCUM` approximately once a minute. Spectrum polling never resets the
+detector's dose or spectrum.
 
 | Prometheus metric                             | Meaning                                                                                                                  |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |

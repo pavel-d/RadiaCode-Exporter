@@ -19,6 +19,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <getopt.h>
 #include <libusb-1.0/libusb.h>
 #include <math.h>
 #include <microhttpd.h>
@@ -52,13 +53,17 @@
 #define RC_CMD_RD_VIRT_SFR        0x0824
 #define RC_CMD_WR_VIRT_SFR        0x0825
 #define RC_CMD_RD_VIRT_STRING     0x0826
+#define RC_CMD_WR_VIRT_STRING 0x0827
 #define RC_CMD_RD_VIRT_SFR_BATCH  0x082A
 
 #define RC_VS_DATA_BUF      0x00000100u
 #define RC_VS_CONFIGURATION 0x00000002u
+#define RC_VS_SPECTRUM 0x00000200u
 #define RC_VS_SPEC_ACCUM 0x00000205u
 #define RC_SPECTRUM_INTERVAL_SECONDS 60
+#define RC_SPECTRUM_RESET_MAX_DURATION 30
 #define RC_VSFR_DEVICE_TIME 0x00000504u
+#define RC_VSFR_DOSE_RESET 0x00008007u
 #define RC_VSFR_CPS         0x00008020u
 #define RC_VSFR_DR_UR_H     0x00008021u
 #define RC_VSFR_DS_UR       0x00008022u
@@ -700,12 +705,15 @@ static int rc_set_local_time(rc_usb_t *rc) {
     return 0;
 }
 
-static int rc_init_exchange(rc_usb_t *rc) {
+static int rc_set_exchange(rc_usb_t *rc) {
     uint8_t payload[4] = {0x01, 0xff, 0x12, 0xff};
     uint8_t out[64];
     int out_len = 0;
+    return rc_execute(rc, RC_CMD_SET_EXCHANGE, payload, sizeof(payload), out, sizeof(out), &out_len);
+}
 
-    if (rc_execute(rc, RC_CMD_SET_EXCHANGE, payload, sizeof(payload), out, sizeof(out), &out_len) != 0) {
+static int rc_init_exchange(rc_usb_t *rc) {
+    if (rc_set_exchange(rc) != 0) {
         log_msg("WARN", "SET_EXCHANGE failed; continuing anyway: %s", g.last_error);
         return -1;
     }
@@ -725,7 +733,6 @@ static int rc_init_exchange(rc_usb_t *rc) {
 
     return 0;
 }
-
 
 static int rc_read_vsfr_u32(rc_usb_t *rc, uint32_t reg, uint32_t *value) {
     uint8_t payload[4];
@@ -835,21 +842,25 @@ static int rc_read_spectrum_format(rc_usb_t *rc) {
     return 0; // Legacy firmware omits the version and sends uncompressed counts.
 }
 
+static bool rc_read_accumulated_spectrum(rc_usb_t *rc, int format, struct rc_spectrum *spectrum) {
+    uint8_t payload[8192];
+    int length = 0;
+    if (rc_read_virtual_string_u32(rc, RC_VS_SPEC_ACCUM, payload, sizeof(payload), &length) != 0) {
+        return false;
+    }
+    if (!rc_decode_spectrum(payload, (size_t)length, format, spectrum)) {
+        set_error("Invalid spectrum payload: format=%d length=%d", format, length);
+        return false;
+    }
+    return true;
+}
+
 static void rc_poll_spectrum(rc_usb_t *rc, int *format) {
     if (*format < 0) {
         *format = rc_read_spectrum_format(rc);
     }
     struct rc_spectrum spectrum;
-    uint8_t payload[8192];
-    int length = 0;
-    bool ok = false;
-    if (*format >= 0 &&
-        rc_read_virtual_string_u32(rc, RC_VS_SPEC_ACCUM, payload, sizeof(payload), &length) == 0) {
-        ok = rc_decode_spectrum(payload, (size_t)length, *format, &spectrum);
-        if (!ok) {
-            set_error("Invalid spectrum payload: format=%d length=%d", *format, length);
-        }
-    }
+    bool ok = *format >= 0 && rc_read_accumulated_spectrum(rc, *format, &spectrum);
     pthread_mutex_lock(&g.lock);
     if (ok) {
         g.spectrum = spectrum;
@@ -859,6 +870,63 @@ static void rc_poll_spectrum(rc_usb_t *rc, int *format) {
     if (!ok) {
         log_msg("WARN", "Spectrum poll failed: %s", g.last_error);
     }
+}
+
+static bool rc_reset_measurement(rc_usb_t *rc, uint16_t command, uint32_t id, const char *measurement) {
+    // A register reset sends only its ID. A virtual-string reset adds a zero byte length.
+    uint8_t payload[8] = {0};
+    wr_le32(payload, id);
+    int payload_length = command == RC_CMD_WR_VIRT_STRING ? 8 : 4;
+    uint8_t reply[32];
+    int reply_length = 0;
+
+    if (rc_execute(rc, command, payload, payload_length, reply, sizeof(reply), &reply_length) != 0) {
+        log_msg("ERROR", "%s reset acknowledgement unavailable: %s", measurement, g.last_error);
+        return false;
+    }
+    if (reply_length != 4 || rd_le32(reply) != 1) {
+        log_msg("ERROR", "%s reset returned an invalid acknowledgement", measurement);
+        return false;
+    }
+    log_msg("INFO", "Device acknowledged %s reset", measurement);
+    return true;
+}
+
+static int reset_dose_and_spectrum(void) {
+    rc_usb_t rc;
+    if (rc_usb_open(&rc) != 0) {
+        log_msg("ERROR", "Cannot reset RadiaCode: %s", g.last_error);
+        return EXIT_FAILURE;
+    }
+    if (rc_set_exchange(&rc) != 0) {
+        log_msg("ERROR", "Cannot initialize USB exchange for reset: %s", g.last_error);
+        rc_usb_close(&rc);
+        return EXIT_FAILURE;
+    }
+
+    int format = rc_read_spectrum_format(&rc);
+    if (format < 0) {
+        log_msg("ERROR", "Cannot verify spectrum format before reset: %s", g.last_error);
+        rc_usb_close(&rc);
+        return EXIT_FAILURE;
+    }
+    bool dose_ok = rc_reset_measurement(&rc, RC_CMD_WR_VIRT_SFR, RC_VSFR_DOSE_RESET, "dose");
+    bool spectrum_ok = rc_reset_measurement(&rc, RC_CMD_WR_VIRT_STRING, RC_VS_SPECTRUM, "spectrum");
+    if (spectrum_ok) {
+        struct rc_spectrum spectrum;
+        if (!rc_read_accumulated_spectrum(&rc, format, &spectrum)) {
+            log_msg("ERROR", "Cannot verify accumulated spectrum after reset: %s", g.last_error);
+            spectrum_ok = false;
+        } else if (spectrum.duration_seconds > RC_SPECTRUM_RESET_MAX_DURATION) {
+            log_msg("ERROR", "Accumulated spectrum still reports %u seconds after reset",
+                    spectrum.duration_seconds);
+            spectrum_ok = false;
+        } else {
+            log_msg("INFO", "Accumulated spectrum verified at %u seconds", spectrum.duration_seconds);
+        }
+    }
+    rc_usb_close(&rc);
+    return dose_ok && spectrum_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static int rc_read_data_buf(rc_usb_t *rc, uint8_t *out, int out_sz, int *out_len) {
@@ -1778,16 +1846,21 @@ static void signal_handler(int sig) {
 }
 
 static void usage(const char *argv0) {
-    fprintf(stderr, "Usage: %s [-c /path/to/config.ini]\n", argv0);
+    fprintf(stderr, "Usage: %s [-c /path/to/config.ini] [--reset-dose-and-spectrum]\n", argv0);
 }
 
 int main(int argc, char **argv) {
     const char *config_path = "./config.ini";
+    static const struct option options[] = {{"reset-dose-and-spectrum", no_argument, NULL, 'R'}, {0}};
+    bool reset = false;
     int opt;
 
-    while ((opt = getopt(argc, argv, "c:h")) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:h", options, NULL)) != -1) {
         switch (opt) {
             case 'c': config_path = optarg; break;
+            case 'R':
+                reset = true;
+                break;
             case 'h':
             default:
                 usage(argv[0]);
@@ -1795,7 +1868,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    load_config(config_path);
+    int config_result = load_config(config_path);
+    if (reset) {
+        if (config_result != 0 || optind != argc) {
+            log_msg("ERROR", "Reset requires a readable configuration and no positional arguments");
+            return EXIT_FAILURE;
+        }
+        return reset_dose_and_spectrum();
+    }
 
     g.start_ts = time(NULL);
 
