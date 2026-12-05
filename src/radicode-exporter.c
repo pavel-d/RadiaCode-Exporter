@@ -35,6 +35,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "spectrum.h"
+
 /* ----------------------------- RadiaCode constants ----------------------------- */
 
 #define RC_USB_VID       0x0483
@@ -53,6 +55,9 @@
 #define RC_CMD_RD_VIRT_SFR_BATCH  0x082A
 
 #define RC_VS_DATA_BUF      0x00000100u
+#define RC_VS_CONFIGURATION 0x00000002u
+#define RC_VS_SPEC_ACCUM 0x00000205u
+#define RC_SPECTRUM_INTERVAL_SECONDS 60
 #define RC_VSFR_DEVICE_TIME 0x00000504u
 #define RC_VSFR_CPS         0x00008020u
 #define RC_VSFR_DR_UR_H     0x00008021u
@@ -85,6 +90,7 @@ typedef struct {
     char ha_device_model[128];
 
     bool exporter_enabled;
+    bool spectrum_enabled;
     char exporter_listen[64];
     int exporter_port;
 } config_t;
@@ -134,6 +140,8 @@ typedef struct {
 
     time_t last_poll_ts;
     time_t start_ts;
+    time_t spectrum_sample_ts;
+    struct rc_spectrum spectrum;
 
     char last_error[256];
 } metrics_t;
@@ -296,6 +304,8 @@ static int load_config(const char *path) {
             else if (strcasecmp(key, "model") == 0) safe_copy(cfg.ha_device_model, sizeof(cfg.ha_device_model), val);
         } else if (strcasecmp(section, "exporter") == 0) {
             if (strcasecmp(key, "enabled") == 0) cfg.exporter_enabled = parse_bool(val);
+            else if (strcasecmp(key, "spectrum_enabled") == 0)
+                cfg.spectrum_enabled = parse_bool(val);
             else if (strcasecmp(key, "listen") == 0) safe_copy(cfg.exporter_listen, sizeof(cfg.exporter_listen), val);
             else if (strcasecmp(key, "port") == 0) cfg.exporter_port = atoi(val);
         }
@@ -803,6 +813,53 @@ static int rc_read_virtual_string_u32(rc_usb_t *rc, uint32_t vs_id, uint8_t *out
     return 0;
 }
 
+static int rc_read_spectrum_format(rc_usb_t *rc) {
+    uint8_t raw[8192];
+    int length = 0;
+    if (rc_read_virtual_string_u32(rc, RC_VS_CONFIGURATION, raw, sizeof(raw) - 1, &length) != 0) {
+        return -1;
+    }
+    raw[length] = 0;
+    const char key[] = "SpecFormatVersion=";
+    char *save = NULL;
+    for (char *line = strtok_r((char *)raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, key, sizeof(key) - 1) == 0) {
+            const char *value = trim(line + sizeof(key) - 1);
+            if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0) {
+                return value[0] - '0';
+            }
+            set_error("Unsupported spectrum format: %s", value);
+            return -1;
+        }
+    }
+    return 0; // Legacy firmware omits the version and sends uncompressed counts.
+}
+
+static void rc_poll_spectrum(rc_usb_t *rc, int *format) {
+    if (*format < 0) {
+        *format = rc_read_spectrum_format(rc);
+    }
+    struct rc_spectrum spectrum;
+    uint8_t payload[8192];
+    int length = 0;
+    bool ok = false;
+    if (*format >= 0 &&
+        rc_read_virtual_string_u32(rc, RC_VS_SPEC_ACCUM, payload, sizeof(payload), &length) == 0) {
+        ok = rc_decode_spectrum(payload, (size_t)length, *format, &spectrum);
+        if (!ok) {
+            set_error("Invalid spectrum payload: format=%d length=%d", *format, length);
+        }
+    }
+    pthread_mutex_lock(&g.lock);
+    if (ok) {
+        g.spectrum = spectrum;
+    }
+    g.spectrum_sample_ts = ok ? time(NULL) : 0;
+    pthread_mutex_unlock(&g.lock);
+    if (!ok) {
+        log_msg("WARN", "Spectrum poll failed: %s", g.last_error);
+    }
+}
 
 static int rc_read_data_buf(rc_usb_t *rc, uint8_t *out, int out_sz, int *out_len) {
     /*
@@ -1504,6 +1561,49 @@ static void mqtt_shutdown(void) {
 
 /* ----------------------------- Prometheus exporter ----------------------------- */
 
+static bool append_spectrum_metrics(char *body, size_t capacity, const metrics_t *m) {
+    if (m->spectrum_sample_ts == 0 || !m->connected) {
+        return true;
+    }
+    const struct rc_spectrum *spectrum = &m->spectrum;
+    int written = snprintf(
+        body, capacity,
+        "# HELP radiacode_spectrum_duration_seconds Acquisition duration of the accumulated spectrum.\n"
+        "# TYPE radiacode_spectrum_duration_seconds gauge\n"
+        "radiacode_spectrum_duration_seconds{device=\"%s\"} %u\n"
+        "# HELP radiacode_spectrum_sample_timestamp_seconds Time the spectrum was read from USB.\n"
+        "# TYPE radiacode_spectrum_sample_timestamp_seconds gauge\n"
+        "radiacode_spectrum_sample_timestamp_seconds{device=\"%s\"} %ld\n"
+        "# HELP radiacode_spectrum_channel_counts Accumulated counts by calibrated energy channel.\n"
+        "# TYPE radiacode_spectrum_channel_counts gauge\n",
+        cfg.device_id, spectrum->duration_seconds, cfg.device_id, (long)m->spectrum_sample_ts);
+    if (written < 0 || (size_t)written >= capacity) {
+        return false;
+    }
+    size_t used = (size_t)written;
+    for (size_t channel = 0; channel + 1 < spectrum->channels; channel++) {
+        double x = (double)channel;
+        double energy =
+            spectrum->calibration[0] + x * (spectrum->calibration[1] + x * spectrum->calibration[2]);
+        written = snprintf(
+            body + used, capacity - used,
+            "radiacode_spectrum_channel_counts{device=\"%s\",channel=\"%zu\",energy_kev=\"%.6f\"} %u\n",
+            cfg.device_id, channel, energy, spectrum->counts[channel]);
+        if (written < 0 || (size_t)written >= capacity - used) {
+            return false;
+        }
+        used += (size_t)written;
+    }
+    // The final channel is hardware underflow/overflow, so it has no energy coordinate.
+    written =
+        snprintf(body + used, capacity - used,
+                 "# HELP radiacode_spectrum_overflow_counts Accumulated hardware underflow/overflow counts.\n"
+                 "# TYPE radiacode_spectrum_overflow_counts gauge\n"
+                 "radiacode_spectrum_overflow_counts{device=\"%s\"} %u\n",
+                 cfg.device_id, spectrum->counts[spectrum->channels - 1]);
+    return written >= 0 && (size_t)written < capacity - used;
+}
+
 static enum MHD_Result http_handler(void *cls,
                                     struct MHD_Connection *connection,
                                     const char *url,
@@ -1589,7 +1689,29 @@ static enum MHD_Result http_handler(void *cls,
         cfg.device_id, m.publish_errors
     );
 
-    struct MHD_Response *resp = MHD_create_response_from_buffer(strlen(body), body, MHD_RESPMEM_MUST_COPY);
+    size_t scalar_length = strlen(body);
+    struct MHD_Response *resp;
+    if (m.spectrum_sample_ts != 0 && m.connected) {
+        size_t capacity = scalar_length + 1024 + m.spectrum.channels * (sizeof(cfg.device_id) + 160);
+        char *combined = malloc(capacity);
+        if (!combined) {
+            return MHD_NO;
+        }
+        memcpy(combined, body, scalar_length + 1);
+        if (!append_spectrum_metrics(combined + scalar_length, capacity - scalar_length, &m)) {
+            free(combined);
+            return MHD_NO;
+        }
+        resp = MHD_create_response_from_buffer(strlen(combined), combined, MHD_RESPMEM_MUST_FREE);
+        if (!resp) {
+            free(combined);
+        }
+    } else {
+        resp = MHD_create_response_from_buffer(scalar_length, body, MHD_RESPMEM_MUST_COPY);
+    }
+    if (!resp) {
+        return MHD_NO;
+    }
     MHD_add_response_header(resp, "Content-Type", "text/plain; version=0.0.4; charset=utf-8");
     enum MHD_Result ret = MHD_queue_response(connection, MHD_HTTP_OK, resp);
     MHD_destroy_response(resp);
@@ -1696,12 +1818,16 @@ int main(int argc, char **argv) {
 
     rc_usb_t rc;
     bool usb_open = false;
+    int spectrum_format = -1;
+    time_t next_spectrum_poll = 0;
     memset(&rc, 0, sizeof(rc));
 
     while (running) {
         if (!usb_open) {
             if (rc_usb_open(&rc) == 0) {
                 usb_open = true;
+                spectrum_format = -1;
+                next_spectrum_poll = 0;
                 mark_connected(1);
                 rc_init_exchange(&rc);
             } else {
@@ -1733,11 +1859,19 @@ int main(int argc, char **argv) {
                     cps, cps * 60.0, dose_rate_usvh, dose_usv, temp_c);
 
             publish_current_metrics();
+
+            struct timespec monotonic;
+            if (cfg.exporter_enabled && cfg.spectrum_enabled &&
+                clock_gettime(CLOCK_MONOTONIC, &monotonic) == 0 && monotonic.tv_sec >= next_spectrum_poll) {
+                rc_poll_spectrum(&rc, &spectrum_format);
+                next_spectrum_poll = monotonic.tv_sec + RC_SPECTRUM_INTERVAL_SECONDS;
+            }
         } else {
             pthread_mutex_lock(&g.lock);
             g.connected = 0;
             g.last_usb_ok = 0;
             g.poll_errors++;
+            g.spectrum_sample_ts = 0;
             pthread_mutex_unlock(&g.lock);
 
             log_msg("ERROR", "Poll failed: %s", g.last_error);

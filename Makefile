@@ -2,20 +2,26 @@ CC ?= gcc
 PKG_CONFIG ?= pkg-config
 
 TARGET := radicode-exporter
-SRC := src/radicode-exporter.c
+SRC := src/radicode-exporter.c src/spectrum.c
 
 CFLAGS ?= -O2 -Wall -Wextra
 LIBS := $(shell $(PKG_CONFIG) --cflags --libs libusb-1.0 libmosquitto libmicrohttpd) -lpthread
 
-.PHONY: all clean install uninstall
+.PHONY: all check clean install uninstall
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) src/spectrum.h
 	$(CC) $(CFLAGS) -o $(TARGET) $(SRC) $(LIBS)
 
+tests/spectrum-test: tests/spectrum-test.c src/spectrum.c src/spectrum.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/spectrum-test.c src/spectrum.c
+
+check: tests/spectrum-test
+	./tests/spectrum-test
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) tests/spectrum-test
 
 install: $(TARGET)
 	install -m 0755 $(TARGET) /usr/local/bin/$(TARGET)

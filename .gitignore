@@ -20,3 +20,4 @@ config.ini
 # OS files
 .DS_Store
 Thumbs.db
+/tests/spectrum-test

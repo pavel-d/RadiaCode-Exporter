@@ -50,5 +50,7 @@ model = RadiaCode 103
 [exporter]
 # Prometheus endpoint: http://host:9788/metrics
 enabled = true
+# Optional: export accumulated energy channels over Prometheus. See docs/spectrum.md.
+spectrum_enabled = false
 listen = 0.0.0.0
 port = 9788
